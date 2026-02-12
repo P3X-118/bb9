@@ -1,0 +1,563 @@
+import logging
+import subprocess
+import sys
+
+import pytest
+from flexmock import flexmock
+
+from borgmatic import execute as module
+
+
+def test_read_lines_yields_single_line():
+    process = subprocess.Popen(['echo', 'hi'], stdout=subprocess.PIPE)
+
+    assert tuple(module.read_lines(process.stdout, process)) == (('hi',),)
+
+
+def test_read_lines_yields_single_line_longer_than_chunk_size():
+    process = subprocess.Popen(
+        ['echo', 'this line is longer than the chunk size'], stdout=subprocess.PIPE
+    )
+
+    assert tuple(flexmock(module, READ_CHUNK_SIZE=16).read_lines(process.stdout, process)) == (
+        (),
+        (),
+        ('this line is longer than the chunk size',),
+    )
+
+
+def test_read_lines_yields_single_line_with_multibyte_unicode_character_spanning_chunk_boundary():
+    # In case it's not clear, "ñ" is a multi-byte UTF-8 character. The "a" shifts it over one byte
+    # so it straddles the chunk boundary.
+    process = subprocess.Popen(['echo', 'aññññññññññññññññññññññññññññññ'], stdout=subprocess.PIPE)
+
+    assert tuple(flexmock(module, READ_CHUNK_SIZE=16).read_lines(process.stdout, process)) == (
+        (),
+        (),
+        (),
+        ('aññññññññññññññññññññññññññññññ',),
+    )
+
+
+def test_read_lines_yields_multiple_lines():
+    process = subprocess.Popen(['echo', 'hi\nthere'], stdout=subprocess.PIPE)
+
+    assert tuple(module.read_lines(process.stdout, process)) == (('hi', 'there'),)
+
+
+def test_read_lines_yields_multiple_lines_plus_partial_line():
+    process = subprocess.Popen(['echo', '-n', 'hi\nthere\npartial'], stdout=subprocess.PIPE)
+
+    assert tuple(module.read_lines(process.stdout, process)) == (('hi', 'there'), ('partial',))
+
+
+def test_read_lines_with_longer_running_process_yields_many_lines():
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            '-c',
+            "import random, string; print('\\n'.join(random.choice(string.ascii_letters) for _ in range(1000)))",
+        ],
+        stdout=subprocess.PIPE,
+    )
+
+    assert tuple(module.read_lines(process.stdout, process))
+
+
+def test_read_lines_yields_nothing():
+    process = subprocess.Popen(['echo', '-n'], stdout=subprocess.PIPE)
+
+    assert tuple(module.read_lines(process.stdout, process)) == ()
+
+
+def test_log_outputs_logs_each_line_separately():
+    hi_record = flexmock(
+        msg='hi',
+        levelno=logging.INFO,
+        levelname='INFO',
+        getMessage=lambda: 'hi',
+    )
+    flexmock(module).should_receive('log_line_to_record').with_args('hi', logging.INFO).and_return(
+        hi_record
+    )
+    flexmock(module.logger).should_receive('handle').with_args(hi_record).once()
+    there_record = flexmock(
+        msg='there',
+        levelno=logging.INFO,
+        levelname='INFO',
+        getMessage=lambda: 'there',
+    )
+    flexmock(module).should_receive('log_line_to_record').with_args(
+        'there', logging.INFO
+    ).and_return(there_record)
+    flexmock(module.logger).should_receive('handle').with_args(there_record).once()
+    flexmock(module).should_receive('interpret_exit_code').and_return(module.Exit_status.SUCCESS)
+
+    hi_process = subprocess.Popen(['echo', 'hi'], stdout=subprocess.PIPE)
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        hi_process,
+        (),
+    ).and_return((hi_process.stdout,))
+
+    there_process = subprocess.Popen(['echo', 'there'], stdout=subprocess.PIPE)
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        there_process,
+        (),
+    ).and_return((there_process.stdout,))
+
+    assert (
+        tuple(
+            module.log_outputs(
+                (hi_process, there_process),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+        == ()
+    )
+
+
+def test_log_outputs_logs_stderr_as_error():
+    flexmock(module).should_receive('log_line_to_record').with_args(str, logging.INFO).never()
+    error_record = flexmock(
+        msg='error',
+        levelno=logging.ERROR,
+        levelname='ERROR',
+        getMessage=lambda: 'error',
+    )
+    flexmock(module).should_receive('log_line_to_record').with_args(
+        'error', logging.ERROR
+    ).and_return(error_record)
+    flexmock(module.logger).should_receive('handle').with_args(error_record).once()
+
+    echo_process = subprocess.Popen(
+        'echo error >&2', stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True
+    )
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        echo_process,
+        (),
+    ).and_return((echo_process.stdout, echo_process.stderr))
+
+    assert (
+        tuple(
+            module.log_outputs(
+                (echo_process,),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+        == ()
+    )
+
+
+def test_log_outputs_skips_logs_for_process_with_none_stdout():
+    flexmock(module).should_receive('log_line_to_record').with_args('hi', logging.INFO).never()
+    there_record = flexmock(
+        msg='there',
+        levelno=logging.INFO,
+        levelname='INFO',
+        getMessage=lambda: 'there',
+    )
+    flexmock(module).should_receive('log_line_to_record').with_args(
+        'there', logging.INFO
+    ).and_return(there_record)
+    flexmock(module.logger).should_receive('handle').with_args(there_record).once()
+    flexmock(module).should_receive('interpret_exit_code').and_return(module.Exit_status.SUCCESS)
+
+    hi_process = subprocess.Popen(['echo', 'hi'], stdout=None)
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        hi_process,
+        (),
+    ).and_return((hi_process.stdout,))
+
+    there_process = subprocess.Popen(['echo', 'there'], stdout=subprocess.PIPE)
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        there_process,
+        (),
+    ).and_return((there_process.stdout,))
+
+    assert (
+        tuple(
+            module.log_outputs(
+                (hi_process, there_process),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+        == ()
+    )
+
+
+def test_log_outputs_returns_output_without_logging_for_output_log_level_none():
+    flexmock(module.logger).should_receive('log').never()
+    flexmock(module).should_receive('interpret_exit_code').and_return(module.Exit_status.SUCCESS)
+
+    hi_process = subprocess.Popen(['echo', 'hi'], stdout=subprocess.PIPE)
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        hi_process,
+        (),
+    ).and_return((hi_process.stdout,))
+
+    there_process = subprocess.Popen(['echo', 'there'], stdout=subprocess.PIPE)
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        there_process,
+        (),
+    ).and_return((there_process.stdout,))
+
+    output_lines = tuple(
+        module.log_outputs(
+            (hi_process, there_process),
+            exclude_stdouts=(),
+            output_log_level=None,
+            borg_local_path='borg',
+            borg_exit_codes=None,
+        )
+    )
+
+    assert output_lines == ('there',)
+
+
+def test_log_outputs_includes_error_output_in_exception():
+    flexmock(module.logger).should_receive('log')
+    flexmock(module).should_receive('interpret_exit_code').and_return(module.Exit_status.ERROR)
+    flexmock(module).should_receive('command_for_process').and_return('grep')
+
+    process = subprocess.Popen(['grep'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    flexmock(module).should_receive('output_buffers_for_process').and_return((process.stdout,))
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        tuple(
+            module.log_outputs(
+                (process,),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+
+    assert error.value.output
+
+
+def test_log_outputs_logs_multiline_error_output():
+    '''
+    Make sure that all error output lines get logged, not just (for instance) the first few lines
+    of a process' traceback.
+    '''
+    flexmock(module).should_receive('interpret_exit_code').and_return(module.Exit_status.ERROR)
+    flexmock(module).should_receive('command_for_process').and_return('grep')
+
+    process = subprocess.Popen(
+        ['python', '-c', 'foopydoo'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    flexmock(module).should_receive('output_buffers_for_process').and_return((process.stdout,))
+    flexmock(module.logger).should_call('handle').at_least().times(3)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        tuple(
+            module.log_outputs(
+                (process,),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+
+
+def test_log_outputs_skips_error_output_in_exception_for_process_with_none_stdout():
+    flexmock(module.logger).should_receive('log')
+    flexmock(module).should_receive('interpret_exit_code').and_return(module.Exit_status.ERROR)
+    flexmock(module).should_receive('command_for_process').and_return('grep')
+
+    process = subprocess.Popen(['grep'], stdout=None)
+    flexmock(module).should_receive('output_buffers_for_process').and_return((process.stdout,))
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        tuple(
+            module.log_outputs(
+                (process,),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+
+    assert error.value.returncode == 2
+    assert not error.value.output
+
+
+def test_log_outputs_kills_other_processes_and_raises_when_one_errors():
+    flexmock(module.logger).should_receive('log')
+    flexmock(module).should_receive('command_for_process').and_return('grep')
+
+    process = subprocess.Popen(['grep'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    flexmock(module).should_receive('interpret_exit_code').with_args(
+        ['grep'],
+        None,
+        'borg',
+        None,
+    ).and_return(module.Exit_status.SUCCESS)
+    flexmock(module).should_receive('interpret_exit_code').with_args(
+        ['grep'],
+        2,
+        'borg',
+        None,
+    ).and_return(module.Exit_status.ERROR)
+    other_process = subprocess.Popen(
+        ['sleep', '2'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    flexmock(module).should_receive('interpret_exit_code').with_args(
+        ['sleep', '2'],
+        None,
+        'borg',
+        None,
+    ).and_return(module.Exit_status.SUCCESS)
+    flexmock(module).should_receive('output_buffers_for_process').with_args(process, ()).and_return(
+        (process.stdout,),
+    )
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        other_process,
+        (),
+    ).and_return((other_process.stdout,))
+    flexmock(other_process).should_call('kill').once()
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        tuple(
+            module.log_outputs(
+                (process, other_process),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+
+    assert error.value.returncode == 2
+    assert error.value.output
+
+
+def test_log_outputs_kills_other_processes_and_returns_when_one_exits_with_warning():
+    flexmock(module.logger).should_receive('log')
+    flexmock(module).should_receive('command_for_process').and_return('grep')
+
+    process = subprocess.Popen(['grep'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    flexmock(module).should_receive('interpret_exit_code').with_args(
+        ['grep'],
+        2,
+        'borg',
+        None,
+    ).and_return(module.Exit_status.WARNING)
+    other_process = subprocess.Popen(
+        ['sleep', '2'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    flexmock(module).should_receive('interpret_exit_code').with_args(
+        ['sleep', '2'],
+        None,
+        'borg',
+        None,
+    ).and_return(module.Exit_status.STILL_RUNNING)
+    flexmock(module).should_receive('output_buffers_for_process').with_args(process, ()).and_return(
+        (process.stdout,),
+    )
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        other_process,
+        (),
+    ).and_return((other_process.stdout,))
+    flexmock(other_process).should_call('kill').once()
+
+    assert (
+        tuple(
+            module.log_outputs(
+                (process, other_process),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+        == ()
+    )
+
+
+def test_log_outputs_vents_other_processes_when_one_exits():
+    '''
+    Execute a command to generate a longish random string and pipe it into another command that
+    exits quickly. The test is basically to ensure we don't hang forever waiting for the exited
+    process to read the pipe, and that the string-generating process eventually gets vented and
+    exits.
+    '''
+    flexmock(module.logger).should_receive('log')
+    flexmock(module).should_receive('command_for_process').and_return('grep')
+
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            '-c',
+            "import random, string; print(''.join(random.choice(string.ascii_letters) for _ in range(40000)))",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    other_process = subprocess.Popen(
+        ['true'],
+        stdin=process.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        process,
+        (process.stdout,),
+    ).and_return((process.stderr,))
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        other_process,
+        (process.stdout,),
+    ).and_return((other_process.stdout,))
+    flexmock(module.os).should_call('read').with_args(
+        process.stderr.fileno(), int
+    ).at_least().once()
+    flexmock(module.os).should_call('read').with_args(
+        process.stdout.fileno(), int
+    ).at_least().once()
+    flexmock(module.os).should_call('read').with_args(
+        other_process.stdout.fileno(), int
+    ).at_least().once()
+
+    assert (
+        tuple(
+            module.log_outputs(
+                (process, other_process),
+                exclude_stdouts=(process.stdout,),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+        == ()
+    )
+
+
+def test_log_outputs_does_not_error_when_one_process_exits():
+    flexmock(module.logger).should_receive('log')
+    flexmock(module).should_receive('command_for_process').and_return('grep')
+
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            '-c',
+            "import random, string; print(''.join(random.choice(string.ascii_letters) for _ in range(40000)))",
+        ],
+        stdout=None,  # Specifically test the case of a process without stdout captured.
+        stderr=None,
+    )
+    other_process = subprocess.Popen(
+        ['true'],
+        stdin=process.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        process,
+        (process.stdout,),
+    ).and_return((process.stderr,))
+    flexmock(module).should_receive('output_buffers_for_process').with_args(
+        other_process,
+        (process.stdout,),
+    ).and_return((other_process.stdout,))
+
+    assert (
+        tuple(
+            module.log_outputs(
+                (process, other_process),
+                exclude_stdouts=(process.stdout,),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+        == ()
+    )
+
+
+def test_log_outputs_truncates_long_error_output():
+    flexmock(module.logger).should_receive('log')
+    flexmock(module).should_receive('command_for_process').and_return('grep')
+
+    process = subprocess.Popen(['grep'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    flexmock(module).should_receive('interpret_exit_code').with_args(
+        ['grep'],
+        2,
+        'borg',
+        None,
+    ).and_return(module.Exit_status.ERROR)
+    flexmock(module).should_receive('output_buffers_for_process').and_return((process.stdout,))
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        tuple(
+            flexmock(module, ERROR_OUTPUT_MAX_LINE_COUNT=0).log_outputs(
+                (process,),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+
+    assert error.value.returncode == 2
+    assert error.value.output.startswith('...')
+
+
+def test_log_outputs_with_no_output_logs_nothing():
+    flexmock(module.logger).should_receive('log').never()
+    flexmock(module).should_receive('interpret_exit_code').and_return(module.Exit_status.SUCCESS)
+
+    process = subprocess.Popen(['true'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    flexmock(module).should_receive('output_buffers_for_process').and_return((process.stdout,))
+
+    assert (
+        tuple(
+            module.log_outputs(
+                (process,),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+        == ()
+    )
+
+
+def test_log_outputs_with_unfinished_process_re_polls():
+    flexmock(module.logger).should_receive('log').never()
+    flexmock(module).should_receive('interpret_exit_code').and_return(module.Exit_status.SUCCESS)
+
+    process = subprocess.Popen(['sleep', '0.001'], stdout=subprocess.PIPE)
+    flexmock(process).should_call('poll').at_least().times(3)
+    flexmock(module).should_receive('output_buffers_for_process').and_return((process.stdout,))
+
+    assert (
+        tuple(
+            module.log_outputs(
+                (process,),
+                exclude_stdouts=(),
+                output_log_level=logging.INFO,
+                borg_local_path='borg',
+                borg_exit_codes=None,
+            )
+        )
+        == ()
+    )
